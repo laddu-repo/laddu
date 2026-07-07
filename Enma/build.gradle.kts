@@ -1,0 +1,10 @@
+version = 6
+
+cloudstream {
+    description = "Enma - Watch Anime Sub & Dub in HD"
+    authors = listOf("laddu")
+    status = 1
+    tvTypes = listOf("Anime", "AnimeMovie", "OVA")
+    language = "en"
+    iconUrl = "https://www.enma.lol/favicon.ico"
+}
