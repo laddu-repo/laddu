@@ -45,6 +45,7 @@ subprojects {
     cloudstream {
         setRepo(System.getenv("GITHUB_REPOSITORY") ?: "https://github.com/laddu-repo/laddu")
         authors = listOf("laddu")
+        requiresResources = false
     }
 
     android {
