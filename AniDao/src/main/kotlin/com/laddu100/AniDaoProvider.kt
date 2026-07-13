@@ -47,16 +47,12 @@ class AniDaoProvider : MainAPI() {
 
     private val baseHeaders = mapOf("Referer" to "$mainUrl/")
 
-    // The homepage feeds every section, so cache the parsed document briefly.
-    @Volatile
-    private var homeCache: Document? = null
+    @Volatile private var homeCache: Document? = null
     private var homeTime = 0L
     private val homeTtl = 5 * 60 * 1000L
 
-    // Search index over the full animelist catalog, rebuilt when stale.
     private data class AnimeEntry(val url: String, val title: String, val poster: String)
-    @Volatile
-    private var indexCache: List<AnimeEntry>? = null
+    @Volatile private var indexCache: List<AnimeEntry>? = null
     private var indexTime = 0L
     private val indexTtl = 15 * 60 * 1000L
 
@@ -100,7 +96,6 @@ class AniDaoProvider : MainAPI() {
                 addDubStatus(dubExist = true, subExist = true)
             })
         }
-        Log.d("AniDao", "homepage ${request.name}: ${home.size} items")
         return newHomePageResponse(request.name, home)
     }
 
@@ -114,12 +109,11 @@ class AniDaoProvider : MainAPI() {
         return doc
     }
 
-    // /search is behind Cloudflare, so we scrape the animelist catalog and filter locally.
+    // /search sits behind Cloudflare; scrape the animelist catalog and filter locally.
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.lowercase().trim()
         if (q.isEmpty()) return emptyList()
-        val index = currentIndex()
-        return index.asSequence()
+        return currentIndex().asSequence()
             .filter { it.title.lowercase().contains(q) }
             .take(maxSearchResults)
             .map { e ->
@@ -159,7 +153,6 @@ class AniDaoProvider : MainAPI() {
                     }
                 }
             }
-            Log.d("AniDao", "index pages $start..$end: +$added entries (total ${results.size})")
             if (added == 0) break
             start = end + 1
         }
@@ -180,7 +173,8 @@ class AniDaoProvider : MainAPI() {
                 } ?: ""
                 AnimeEntry(url, title, poster)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.d("AniDao", "parseListPage $page: ${e.message}")
             emptyList()
         }
     }
@@ -213,8 +207,7 @@ class AniDaoProvider : MainAPI() {
         val seenEps = mutableSetOf<String>()
         var epRows = doc.select("""[data-an-panel="oldest"] article.an-episode-row""")
         if (epRows.isEmpty()) epRows = doc.select("article.an-episode-row")
-        // The list renders newest-first in the DOM, so walk it backwards to
-        // expose episodes in ascending order.
+        // DOM renders newest-first; reverse so the episode list ascends.
         val orderedRows = epRows.reversed()
 
         for (row in orderedRows) {
@@ -224,7 +217,6 @@ class AniDaoProvider : MainAPI() {
 
             val titleText = row.selectFirst(".an-episode-row__title a")?.text()?.trim() ?: ""
             val epNum = Regex("-episode-(\\d+)").find(href)?.groupValues?.get(1)?.toIntOrNull()
-            // Strip trailing "Episode N" and leading "N " prefix that the site adds to titles.
             val epName = titleText
                 .replace(Regex("\\s*[Ee]pisode\\s*\\d+\\s*$"), "")
                 .replace(Regex("^\\d+\\s+"), "")
@@ -235,12 +227,9 @@ class AniDaoProvider : MainAPI() {
             val hasSub = row.select(".an-badge--sub").isNotEmpty()
             val hasDub = row.select(".an-badge--dub").isNotEmpty()
 
-            // Encode the requested DubStatus into the episode data string so that
-            // loadLinks() can fetch only the matching panel (sub/hsub for Subbed
-            // tab, dub for Dubbed tab). This is what makes Sub/Dub separation work.
-            // Hardsub streams live in their own "hsub" panel on the watch page,
-            // but we surface them in the Subbed tab (with a clear "(Hardsub)"
-            // label) because that's where users expect to find them.
+            // Stash the requested DubStatus in the data string so loadLinks only
+            // fetches the matching panel. Hardsub lives in its own "hsub" panel
+            // but is surfaced under the Subbed tab.
             if (hasSub || hasHsub) {
                 subEpisodes.add(newEpisode("$href|sub") {
                     this.name = epName
@@ -255,8 +244,6 @@ class AniDaoProvider : MainAPI() {
             }
         }
 
-        Log.d("AniDao", "load $title: ${subEpisodes.size} sub, ${dubEpisodes.size} dub eps")
-        // Always expose as Anime so the Subbed/Dubbed tabs render.
         return newAnimeLoadResponse(title, url, TvType.Anime) {
             this.posterUrl = posterUrl
             this.year = year
@@ -275,8 +262,6 @@ class AniDaoProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Data string is "$watchUrl|$type" where type is "sub" or "dub".
-        // Hardsub is part of the Subbed tab (merged), per user requirement.
         val parts = data.split("|")
         val watchUrl = parts[0]
         val type = parts.getOrElse(1) { "sub" }
@@ -284,10 +269,7 @@ class AniDaoProvider : MainAPI() {
         val doc = fetchWatchDoc(watchUrl)
         var found = false
 
-        // Subbed tab → fetch hsub + sub panels (hardsub is merged into Subbed).
-        // Dubbed tab → fetch only the dub panel.
-        // This is THE fix for "sub and dub separation not working" and
-        // "hardsubs too loads in dub" — each tab now only returns its own sources.
+        // Each tab only fetches its own panels: hsub+sub for Subbed, dub for Dubbed.
         val panels = if (type == "dub") {
             listOf("dub" to SourceKind.DUB)
         } else {
@@ -306,7 +288,6 @@ class AniDaoProvider : MainAPI() {
                 }
             }
         }
-        Log.d("AniDao", "loadLinks $data type=$type: found=$found")
         return found
     }
 
@@ -314,36 +295,24 @@ class AniDaoProvider : MainAPI() {
         SUB("Sub"), DUB("Dub"), HARDSUB("Hardsub")
     }
 
-    /**
-     * Fetches the watch-online page. AniDao has a known soft-404 quirk where
-     * episode 1 of long-running anime (e.g. One Piece) is linked as
-     * `/watch-online/one-piece-100-episode-1` but that URL returns a "not found"
-     * page (HTTP 200 with an error body). The real URL is
-     * `/watch-online/one-piece-episode-1`. Detect the soft-404 (no source
-     * panels present) and retry with the `-100-` segment stripped from the slug.
-     */
+    // AniDao soft-404s episode-1 URLs of long anime (e.g. one-piece-100-episode-1);
+    // the real URL drops the "-100-" segment, so retry with it stripped.
     private suspend fun fetchWatchDoc(url: String): Document {
         val doc = app.get(url, headers = baseHeaders).document
-        val hasPanels = doc.selectFirst(
-            """[data-an-panel="sub"], [data-an-panel="dub"], [data-an-panel="hsub"]"""
-        ) != null
-        if (hasPanels) return doc
+        if (hasAnyPanel(doc)) return doc
 
-        // Soft-404 fallback: strip a stray "-100-" segment that some episode-1
-        // URLs carry (e.g. one-piece-100-episode-1 → one-piece-episode-1).
         val altUrl = url.replace(Regex("-100-episode-"), "-episode-")
         if (altUrl != url) {
-            Log.d("AniDao", "fetchWatchDoc: soft-404 fallback $url -> $altUrl")
+            Log.d("AniDao", "soft-404 retry: $url -> $altUrl")
             val altDoc = app.get(altUrl, headers = baseHeaders).document
-            if (altDoc.selectFirst(
-                    """[data-an-panel="sub"], [data-an-panel="dub"], [data-an-panel="hsub"]"""
-                ) != null
-            ) {
-                return altDoc
-            }
+            if (hasAnyPanel(altDoc)) return altDoc
         }
         return doc
     }
+
+    private fun hasAnyPanel(doc: Document) = doc.selectFirst(
+        """[data-an-panel="sub"], [data-an-panel="dub"], [data-an-panel="hsub"]"""
+    ) != null
 
     private suspend fun resolveEmbed(
         embedUrl: String,
@@ -356,47 +325,35 @@ class AniDaoProvider : MainAPI() {
             when {
                 embedUrl.contains("vivibebe.site") || embedUrl.contains("bibiemb.xyz") -> {
                     val html = app.get(embedUrl, headers = baseHeaders).text
-                    val m3u8 = m3u8Regex.find(html)?.value
-                    if (m3u8 != null) {
-                        callback(m3u8Link(label, m3u8, embedUrl))
-                        true
-                    } else false
+                    extractM3u8(html)?.let { callback(m3u8Link(label, it, embedUrl)); true } ?: false
                 }
                 embedUrl.contains("otakuhg.site") || embedUrl.contains("otakuvid.online") -> {
                     val html = app.get(embedUrl, headers = baseHeaders).text
-                    var m3u8 = m3u8Regex.find(html)?.value
-                    if (m3u8 == null) {
-                        val unpacked = JsPacker.parseAndUnpack(html)
-                        if (unpacked != null) m3u8 = m3u8Regex.find(unpacked)?.value
-                    }
-                    if (m3u8 != null) {
-                        callback(m3u8Link(label, m3u8, embedUrl))
-                        true
-                    } else false
+                    val m3u8 = extractM3u8(html)
+                        ?: JsPacker.parseAndUnpack(html)?.let { extractM3u8(it) }
+                    m3u8?.let { callback(m3u8Link(label, it, embedUrl)); true } ?: false
                 }
                 embedUrl.contains("playmogo.com") -> {
                     loadExtractor(embedUrl, referer, subtitleCallback, callback)
                 }
                 else -> {
-                    val loaded = loadExtractor(embedUrl, referer, subtitleCallback, callback)
-                    if (loaded) true
-                    else {
+                    if (loadExtractor(embedUrl, referer, subtitleCallback, callback)) {
+                        true
+                    } else {
                         val html = app.get(embedUrl, headers = baseHeaders).text
-                        val m3u8 = m3u8Regex.find(html)?.value
-                        if (m3u8 != null) {
-                            callback(m3u8Link(label, m3u8, embedUrl))
-                            true
-                        } else false
+                        extractM3u8(html)?.let { callback(m3u8Link(label, it, embedUrl)); true } ?: false
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.d("AniDao", "resolveEmbed failed $embedUrl: ${e.message}")
+            Log.d("AniDao", "resolveEmbed $embedUrl: ${e.message}")
             false
         }
     }
 
-    private suspend fun m3u8Link(label: String, m3u8: String, referer: String) = newExtractorLink(
+    private fun extractM3u8(html: String): String? = m3u8Regex.find(html)?.value
+
+    private fun m3u8Link(label: String, m3u8: String, referer: String) = newExtractorLink(
         source = name,
         name = label,
         url = m3u8,
@@ -414,22 +371,23 @@ class AniDaoProvider : MainAPI() {
             val label = Regex("""(?:sub_1|c1_label)=([^&]+)""").find(query)?.groupValues?.get(1)
                 ?.let { URLDecoder.decode(it, "UTF-8") } ?: "English"
             subtitleCallback.invoke(SubtitleFile(label, decoded))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.d("AniDao", "passSubtitle: ${e.message}")
         }
     }
 
     private fun domainName(url: String): String {
         return try {
             URL(url).host.substringBefore(".")
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             "unknown"
         }
     }
 
     private fun toAnimePath(watchHref: String): String {
         val slug = watchHref.substringAfter("/watch-online/", "")
-            // Strip "-episode-N" and any stray "-100-" segment that episode-1
-            // URLs carry on AniDao (e.g. one-piece-100-episode-1 → one-piece).
+            // Strip "-episode-N" (and any stray "-100-" on episode-1 URLs) to map
+            // a /watch-online/<slug>-episode-N link to /anime/<slug>.
             .replace(Regex("-100-episode-\\d+.*"), "")
             .replace(Regex("-episode-\\d+.*"), "")
             .trim()
@@ -437,7 +395,7 @@ class AniDaoProvider : MainAPI() {
     }
 }
 
-// Unpacks eval(function(p,a,c,k,e,d){...}) payloads used by otakuhg.site / otakuvid.online embeds.
+// Unpacks eval(function(p,a,c,k,e,d){...}) payloads used by otakuhg/otakuvid embeds.
 object JsPacker {
     private const val CHARS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -456,93 +414,85 @@ object JsPacker {
         var payload = p
         for (i in c - 1 downTo 0) {
             if (i < k.size && k[i].isNotEmpty()) {
-                val key = k[i]
-                val baseStr = baseN(i, a)
-                val regex = Regex("\\b$baseStr\\b")
-                payload = payload.replace(regex, key)
+                payload = payload.replace(Regex("\\b${baseN(i, a)}\\b"), k[i])
             }
         }
         return payload
     }
 
     fun parseAndUnpack(html: String): String? {
-        val startIdx = html.indexOf("eval(function(p,a,c,k,e,d)")
-        val actualStart = if (startIdx != -1) startIdx else html.indexOf("function(p,a,c,k,e,d)")
-        if (actualStart == -1) return null
+        val markerIdx = html.indexOf("function(p,a,c,k,e,d)")
+        if (markerIdx == -1) return null
 
-        val openBraceIdx = html.indexOf("{", actualStart)
-        if (openBraceIdx == -1) return null
+        val openBrace = html.indexOf("{", markerIdx)
+        if (openBrace == -1) return null
 
-        var braceCount = 1
-        var j = openBraceIdx + 1
-        while (j < html.length && braceCount > 0) {
-            if (html[j] == '{') braceCount++
-            else if (html[j] == '}') braceCount--
-            j++
-        }
-
-        val argsStartIdx = html.indexOf("(", j - 1)
-        if (argsStartIdx == -1) return null
-
-        var argsParenCount = 1
-        var kIdx = argsStartIdx + 1
-        while (kIdx < html.length && argsParenCount > 0) {
-            if (html[kIdx] == '(') argsParenCount++
-            else if (html[kIdx] == ')') argsParenCount--
-            kIdx++
-        }
-
-        val argsStr = html.substring(argsStartIdx + 1, kIdx - 1).trim()
-        if (argsStr.isEmpty()) return null
-
-        val startChar = argsStr.first()
-        var payload = ""
-        var i = 1
-        while (i < argsStr.length) {
-            if (argsStr[i] == startChar) {
-                var backslashCount = 0
-                var m = i - 1
-                while (m >= 0 && argsStr[m] == '\\') {
-                    backslashCount++
-                    m--
-                }
-                if (backslashCount % 2 == 0) break
+        var i = openBrace + 1
+        var depth = 1
+        while (i < html.length && depth > 0) {
+            when (html[i]) {
+                '{' -> depth++
+                '}' -> depth--
             }
-            payload += argsStr[i]
             i++
         }
 
-        payload = payload.replace("\\$startChar", startChar.toString()).replace("\\\\", "\\")
+        val argsStart = html.indexOf("(", i - 1)
+        if (argsStart == -1) return null
 
-        val rest = argsStr.substring(i + 1)
-        val restQuoteMatch = Regex("[\"']").find(rest) ?: return null
-        val quotePos = restQuoteMatch.range.first
-        val restQuoteChar = restQuoteMatch.value
-
-        val ints = Regex("\\b\\d+\\b").findAll(rest.substring(0, quotePos)).map { it.value.toInt() }.toList()
-        if (ints.size < 2) return null
-        val a = ints[0]
-        val c = ints[1]
-
-        var keysStr = ""
-        var jj = quotePos + 1
-        while (jj < rest.length) {
-            if (rest[jj].toString() == restQuoteChar) {
-                var backslashCount = 0
-                var m = jj - 1
-                while (m >= 0 && rest[m] == '\\') {
-                    backslashCount++
-                    m--
-                }
-                if (backslashCount % 2 == 0) break
+        var j = argsStart + 1
+        depth = 1
+        while (j < html.length && depth > 0) {
+            when (html[j]) {
+                '(' -> depth++
+                ')' -> depth--
             }
-            keysStr += rest[jj]
-            jj++
+            j++
         }
 
-        keysStr = keysStr.replace("\\$restQuoteChar", restQuoteChar).replace("\\\\", "\\")
+        val argsStr = html.substring(argsStart + 1, j - 1).trim()
+        if (argsStr.isEmpty()) return null
+
+        val startChar = argsStr.first()
+        val (payload, payloadEnd) = readQuoted(argsStr, 0, startChar) ?: return null
+
+        val rest = argsStr.substring(payloadEnd + 1)
+        val restQuote = Regex("[\"']").find(rest) ?: return null
+        val quotePos = restQuote.range.first
+        val quoteChar = restQuote.value
+
+        val ints = Regex("\\b\\d+\\b")
+            .findAll(rest.substring(0, quotePos))
+            .map { it.value.toInt() }
+            .toList()
+        if (ints.size < 2) return null
+
+        val (keysStr, _) = readQuoted(rest, quotePos, quoteChar) ?: return null
         val keys = keysStr.split("|")
 
-        return unpack(payload, a, c, keys)
+        return unpack(payload, ints[0], ints[1], keys)
     }
+
+    // Reads a JS-style quoted string at src[start] (must equal `quote`).
+    // Returns the unescaped value and the index of the closing quote.
+    private fun readQuoted(src: String, start: Int, quote: Char): Pair<String, Int>? {
+        if (start >= src.length || src[start] != quote) return null
+        val sb = StringBuilder()
+        var i = start + 1
+        while (i < src.length) {
+            val ch = src[i]
+            if (ch == quote) {
+                var bs = 0
+                var k = i - 1
+                while (k >= 0 && src[k] == '\\') { bs++; k-- }
+                if (bs % 2 == 0) return unescape(sb.toString(), quote) to i
+            }
+            sb.append(ch)
+            i++
+        }
+        return null
+    }
+
+    private fun unescape(s: String, quote: Char): String =
+        s.replace("\\$quote", quote.toString()).replace("\\\\", "\\")
 }
